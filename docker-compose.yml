@@ -1,0 +1,336 @@
+version: "3.9"
+
+# NeoCortex — Full stack (pull-only, no build)
+# Usage:
+#   cp .env.example .env    # fill in your API keys
+#   docker compose up -d
+
+services:
+
+  # ── Infrastructure ──────────────────────────────────────────────────────────
+
+  redis:
+    image: redis:7-alpine
+    container_name: neocortex_redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    networks:
+      - neocortex_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  db:
+    image: postgres:15
+    container_name: neocortex_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_DB: ${DB_NAME:-bpi_france_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - neocortex_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Cognee microservice ──────────────────────────────────────────────────────
+
+  cognee-db:
+    image: postgres:15
+    container_name: cognee_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-workspace_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-workspace_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-workspace_db}
+    volumes:
+      - cognee_pgdata:/var/lib/postgresql/data
+    networks:
+      - cognee_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-workspace_user}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  neo4j:
+    image: neo4j:5
+    container_name: cognee_neo4j
+    restart: unless-stopped
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-neo4j_pass}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+      NEO4J_server_memory_heap_initial__size: 2G
+      NEO4J_server_memory_heap_max__size: 4G
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      - neo4j_plugins:/plugins
+    networks:
+      - cognee_net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 40s
+
+  cognee-mcp:
+    image: mhamed4/cognee-layer-mcp:latest
+    container_name: cognee_mcp_server
+    restart: unless-stopped
+    ports:
+      - "8001:8000"
+    networks:
+      - cognee_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      cognee-db:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+    environment:
+      TRANSPORT_MODE: http
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_ENDPOINT: ${LLM_ENDPOINT}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-openai/text-embedding-3-small}
+      EMBEDDING_ENDPOINT: ${EMBEDDING_ENDPOINT}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY}
+      DB_PROVIDER: postgres
+      DB_HOST: cognee-db
+      DB_PORT: "5432"
+      DB_NAME: ${COGNEE_DB_NAME:-cognee_db}
+      DB_USERNAME: ${POSTGRES_USER:-workspace_user}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-workspace_pass}
+      VECTOR_DB_PROVIDER: lancedb
+      GRAPH_DATABASE_PROVIDER: neo4j
+      GRAPH_DATABASE_URL: bolt://neo4j:7687
+      GRAPH_DATABASE_USERNAME: ${NEO4J_USER:-neo4j}
+      GRAPH_DATABASE_PASSWORD: ${NEO4J_PASSWORD:-neo4j_pass}
+      ENABLE_BACKEND_ACCESS_CONTROL: "False"
+      REQUIRE_AUTHENTICATION: "False"
+    volumes:
+      - cognee_data:/app/cognee_data
+      - cognee_storage:/app/cognee_storage
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
+  mcp-wrapper:
+    image: mhamed4/cognee-layer-wrapper:latest
+    container_name: cognee_mcp_wrapper
+    restart: unless-stopped
+    ports:
+      - "8002:8002"
+    networks:
+      - cognee_net
+    depends_on:
+      cognee-mcp:
+        condition: service_healthy
+    environment:
+      MCP_SERVER_URL: "http://cognee-mcp:8000"
+      MCP_WRAPPER_PORT: "8002"
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_MODEL: ${LLM_MODEL:-openai/gpt-4o}
+      LLM_ENDPOINT: ${LLM_ENDPOINT}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-openai/text-embedding-3-small}
+      EMBEDDING_ENDPOINT: ${EMBEDDING_ENDPOINT}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY}
+      GRAPH_DATABASE_URL: "bolt://neo4j:7687"
+      GRAPH_DATABASE_USERNAME: ${NEO4J_USER:-neo4j}
+      GRAPH_DATABASE_PASSWORD: ${NEO4J_PASSWORD:-neo4j_pass}
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8002/health')\""]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  cognee-web:
+    image: mhamed4/cognee-layer-web:latest
+    container_name: cognee_web
+    restart: unless-stopped
+    ports:
+      - "8003:8000"
+    networks:
+      - cognee_net
+    depends_on:
+      cognee-db:
+        condition: service_healthy
+      cognee-mcp:
+        condition: service_started
+    environment:
+      DB_HOST: cognee-db
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-workspace_db}
+      DB_USER: ${POSTGRES_USER:-workspace_user}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-workspace_pass}
+      MCP_SERVER_URL: "http://cognee-mcp:8000"
+      MCP_WRAPPER_URL: "http://mcp-wrapper:8002"
+
+  # ── Ontology microservice ────────────────────────────────────────────────────
+
+  ontology-db:
+    image: postgres:15
+    container_name: ontology_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${ONTOLOGY_DB_USER:-workspace_user}
+      POSTGRES_PASSWORD: ${ONTOLOGY_DB_PASSWORD:-workspace_pass}
+      POSTGRES_DB: ${ONTOLOGY_DB_NAME:-workspace_db}
+    volumes:
+      - ontology_pgdata:/var/lib/postgresql/data
+    networks:
+      - ontology_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ONTOLOGY_DB_USER:-workspace_user}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ontology-api:
+    image: khaledgardabbou7/ontology-backend:latest
+    container_name: ontology_api
+    restart: unless-stopped
+    depends_on:
+      ontology-db:
+        condition: service_healthy
+    environment:
+      DB_USER: ${ONTOLOGY_DB_USER:-workspace_user}
+      DB_PASSWORD: ${ONTOLOGY_DB_PASSWORD:-workspace_pass}
+      DB_HOST: ontology-db
+      DB_PORT: "5432"
+      DB_NAME: ${ONTOLOGY_DB_NAME:-workspace_db}
+      APP_ENV: ${APP_ENV:-development}
+      API_KEY_1: ${ONTOLOGY_API_KEY_1}
+      API_BASE_1: ${ONTOLOGY_API_BASE_1}
+      LITELLM_MODEL: ${LITELLM_MODEL:-azure/gpt-4o}
+    ports:
+      - "7778:7777"
+    networks:
+      - ontology_net
+
+  # ── Core microservices ───────────────────────────────────────────────────────
+
+  context-adapter:
+    image: mayssenbha/neocortex-context-adapter:latest
+    container_name: neocortex_context_adapter
+    restart: unless-stopped
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8000"
+      REDIS_URL: redis://redis:6379/0
+      MOCK_RETRIEVAL: "0"
+      COGNEE_MCP_URL: "http://mcp-wrapper:8002/mcp"
+      GRAPHRAG_MCP_URL: "http://host.docker.internal:8100/mcp"
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY}
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT}
+      COHERE_API_KEY: ${COHERE_API_KEY}
+    ports:
+      - "8500:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - neocortex_net
+      - cognee_net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/healthz"]
+      interval: 15s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
+
+  bpi-agent:
+    image: mayssenbha/neocortex-bpi-agent:latest
+    container_name: neocortex_bpi_agent
+    restart: unless-stopped
+    depends_on:
+      context-adapter:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+    environment:
+      CONTEXT_ADAPTER_URL: http://context-adapter:8000/jit-mcp/mcp
+      DB_HOST: db
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:-postgres}
+      DB_NAME: ${DB_NAME:-bpi_france_db}
+      DB_PORT: "5432"
+      JWT_SECRET: ${JWT_SECRET}
+      LLM_MODEL: ${BPI_LLM_MODEL:-gpt-4o}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY}
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT}
+    ports:
+      - "7777:8000"
+    networks:
+      - neocortex_net
+
+  ui:
+    image: mayssenbha/neocortex-ui:latest
+    container_name: neocortex_ui
+    restart: unless-stopped
+    depends_on:
+      - bpi-agent
+      - context-adapter
+    environment:
+      BPI_BASE: "http://localhost:7777"
+      ADAPTER_BASE: "http://localhost:8500"
+      API_BASE: "http://localhost:8003"
+      NGINX_MCP_UPSTREAM: "mcp-wrapper:8002"
+      NGINX_COGNEE_API_UPSTREAM: "cognee-web:8000"
+      NGINX_COGNEE_WEB_UPSTREAM: "cognee-web:8000"
+      NGINX_ONTOLOGY_UPSTREAM: "ontology-api:7777"
+    ports:
+      - "3000:80"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - neocortex_net
+      - cognee_net
+      - ontology_net
+
+networks:
+  neocortex_net:
+    driver: bridge
+    name: neocortex_net
+  cognee_net:
+    driver: bridge
+    name: cognee_net
+  ontology_net:
+    driver: bridge
+    name: ontology_net
+
+volumes:
+  pgdata:
+  cognee_pgdata:
+  ontology_pgdata:
+  cognee_data:
+  cognee_storage:
+  neo4j_data:
+  neo4j_logs:
+  neo4j_plugins:
